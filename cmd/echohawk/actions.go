@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
-	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/omit"
 	"github.com/disgoorg/snowflake/v2"
@@ -27,9 +27,8 @@ func renderMessage(cfg *Config, key string, msg discord.Message, count int64, co
 
 // executeActions sends the alert and runs every action listed in ACTIONS.
 // It is called only when the spam threshold is exceeded.
-func (c *Checker) executeActions(e *events.MessageCreate, cfg *Config, count int64, content string, similarMsgs []cachedMsg) {
-	msg := e.Message
-	r := e.Client().Rest
+func (c *Checker) executeActions(client *bot.Client, msg discord.Message, cfg *Config, count int64, content string, similarMsgs []cachedMsg) {
+	r := client.Rest
 
 	for action := range cfg.Actions {
 		switch action {

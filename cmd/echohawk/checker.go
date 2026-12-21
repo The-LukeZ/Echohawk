@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"sync/atomic"
 
+	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/cache"
+	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
 	valkey "github.com/valkey-io/valkey-go"
@@ -90,7 +92,6 @@ func (c *Checker) HandleMessage(e *events.MessageCreate) {
 
 	userID := msg.Author.ID.String()
 	msgKey := fmt.Sprintf("user:%s:messages", userID)
-	counterKey := fmt.Sprintf("user:%s:similar_count", userID)
 
 	// --- Step 1: Fetch the user's last N messages from Valkey ---
 	// .Do() sends a single command. The builder pattern (B().Lrange()...) is
@@ -122,6 +123,40 @@ func (c *Checker) HandleMessage(e *events.MessageCreate) {
 		return
 	}
 
+	c.recordMatch(ctx, e.Client(), msg, cfg, content, similarMsgs)
+}
+
+// markCounted records that messageID has already counted toward the user's
+// similarity counter. SADD returns 1 only the first time a member is added
+// to the set, so the bool tells the caller whether this is the first count
+// for that message. The set shares the message cache's TTL.
+func (c *Checker) markCounted(ctx context.Context, userID, messageID string) (bool, error) {
+	countedKey := fmt.Sprintf("user:%s:counted", userID)
+	added, err := c.vk.Do(ctx,
+		c.vk.B().Sadd().Key(countedKey).Member(messageID).Build(),
+	).AsInt64()
+	if err != nil {
+		return false, err
+	}
+	c.vk.Do(ctx, c.vk.B().Expire().Key(countedKey).Seconds(cacheTTL).Build())
+	return added == 1, nil
+}
+
+// recordMatch is the counting step shared by new messages and edits: it
+// counts msg at most once, bumps the rolling counter and fires the actions
+// when the threshold is reached.
+func (c *Checker) recordMatch(ctx context.Context, client *bot.Client, msg discord.Message, cfg *Config, content string, similarMsgs []cachedMsg) {
+	first, err := c.markCounted(ctx, msg.Author.ID.String(), msg.ID.String())
+	if err != nil {
+		fmt.Println("valkey sadd error:", err)
+		return
+	}
+	if !first {
+		return // this message already counted once (e.g. an earlier edit)
+	}
+
+	counterKey := fmt.Sprintf("user:%s:similar_count", msg.Author.ID.String())
+
 	// --- Step 4: Increment the rolling similarity counter ---
 	// INCR is atomic, so concurrent messages won't cause a race condition.
 	count, err := c.vk.Do(ctx,
@@ -141,6 +176,6 @@ func (c *Checker) HandleMessage(e *events.MessageCreate) {
 	// --- Step 5: Execute configured actions when threshold exceeded, then reset counter ---
 	if count >= cfg.AlertAfter {
 		c.vk.Do(ctx, c.vk.B().Del().Key(counterKey).Build())
-		c.executeActions(e, cfg, count, content, similarMsgs)
+		c.executeActions(client, msg, cfg, count, content, similarMsgs)
 	}
 }
