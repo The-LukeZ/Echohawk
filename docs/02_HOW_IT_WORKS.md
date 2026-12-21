@@ -19,24 +19,29 @@ When a non-bot message is posted in the configured guild, the bot:
 5. If at least one previous message meets `similarity_min`, the message is recorded in `user:<userID>:counted` (so it counts at most once, see "Message edits" below) and the bot increments a rolling counter stored at `user:<userID>:similar_count`.
    - The counter key is created atomically via `INCR` and given a TTL of `window_seconds` on first increment.
    - This produces a sliding window: repeated similar messages within `window_seconds` seconds increment the same counter.
+   - Only the message that finds a match counts, so the first message of a group never does. N identical messages reach a count of N - 1: with `alert_after = 3`, the actions fire on the 4th similar message.
 6. If the counter reaches or exceeds `alert_after`, the bot deletes the counter key and runs whichever moderation actions are configured (alert, delete, DM, timeout, kick, ban - see "Actions" below).
 
 ## Storage keys and invariants
 
 - `user:<id>:messages` - list (LPUSH) of recent normalized messages for the user. The list is trimmed to `maxCached` (default 30) and given a TTL of `cacheTTL` (default 3600s) on each write.
 - `user:<id>:similar_count` - incrementing integer used to count similar messages inside the rolling window. TTL equals `WINDOW_SECONDS`.
-- `user:<id>:counted` - set of message IDs that have already counted toward `similar_count`. A message is added the first time it matches (as a new message or after an edit) and never counts again. TTL equals `cacheTTL`, refreshed on each add.
+- `user:<id>:counted` - set of message IDs that have already counted toward `similar_count`. A message is added the first time it matches (as a new message or after an edit) and never counts again. TTL equals `cacheTTL`, refreshed on each add (SADD and EXPIRE run in one MULTI/EXEC transaction).
 
 ## Message edits
 
 Edits (`GuildMessageUpdate`) are handled by `HandleMessageUpdate`, so a user can't post varied messages and then edit them into duplicates to get past the check.
 
-1. The same filters as for new messages apply: bot authors, other guilds and excluded channels are ignored.
+1. The same filters as for new messages apply: bot authors, other guilds and excluded channels are ignored. An update without an author is ignored too.
 2. The edited content is normalized the same way and the user's cached entry for that message ID is looked up in `user:<id>:messages`.
 3. The update is skipped when the message isn't cached (older than `cacheTTL`, trimmed past `maxCached`, or filtered when posted) or when its normalized text didn't change (Discord also sends updates when a link preview loads).
 4. If the edited text normalizes to empty, the cached entry is removed and nothing else happens.
 5. Otherwise the cached entry is replaced in place: `LINSERT BEFORE <old> <new>` then `LREM <key> 1 <old>`. Both commands find the entry by its exact value, not its index, so a message pushed in between can't make them hit the wrong entry.
-6. The new text is compared against the user's *other* cached messages (never the edited message's own entry). On a match it goes through the same counting step as a new message, including the once-per-message rule: a message that already counted (when posted, or after an earlier edit) doesn't count again. With `delete_last`, the edited message is the one deleted.
+6. The list is read again after the swap, and the new text is compared against the user's *other* cached messages (never the edited message's own entry). On a match it goes through the same counting step as a new message, including the once-per-message rule: a message that already counted (when posted, or after an earlier edit) doesn't count again. With `delete_last`, the edited message is the one deleted.
+
+The read after the swap matters when the same user edits two messages at once: whichever handler reads last sees both new texts, instead of each comparing against a list read before the other edit landed.
+
+Edits to messages that aren't cached are ignored. This includes a message that had no text when posted (for example only an image or embed), because empty messages are never cached. Text edited into such a message later is not checked.
 
 Deleted messages are not handled: Discord's delete event carries no author, so the bot can't tell whose list to update. Their entries stay cached until they expire or are trimmed.
 
