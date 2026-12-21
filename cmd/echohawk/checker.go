@@ -132,13 +132,26 @@ func (c *Checker) HandleMessage(e *events.MessageCreate) {
 // for that message. The set shares the message cache's TTL.
 func (c *Checker) markCounted(ctx context.Context, userID, messageID string) (bool, error) {
 	countedKey := fmt.Sprintf("user:%s:counted", userID)
-	added, err := c.vk.Do(ctx,
+	// SADD and EXPIRE go out together as one MULTI/EXEC transaction, so the
+	// set can't end up without a TTL if the second command were to fail
+	// on its own. DoMulti returns one result per command, in order.
+	res := c.vk.DoMulti(ctx,
+		c.vk.B().Multi().Build(),
 		c.vk.B().Sadd().Key(countedKey).Member(messageID).Build(),
-	).AsInt64()
+		c.vk.B().Expire().Key(countedKey).Seconds(cacheTTL).Build(),
+		c.vk.B().Exec().Build(),
+	)
+	execRes, err := res[3].ToArray()
 	if err != nil {
 		return false, err
 	}
-	c.vk.Do(ctx, c.vk.B().Expire().Key(countedKey).Seconds(cacheTTL).Build())
+	added, err := execRes[0].AsInt64()
+	if err != nil {
+		return false, err
+	}
+	if err := execRes[1].Error(); err != nil {
+		return false, err
+	}
 	return added == 1, nil
 }
 
@@ -213,6 +226,11 @@ func (c *Checker) HandleMessageUpdate(e *events.GuildMessageUpdate) {
 	if msg.Author.Bot {
 		return
 	}
+	// Discord sends full message objects on updates, so this shouldn't
+	// happen; it guards against a partial payload being read as user 0.
+	if msg.Author.ID == 0 {
+		return
+	}
 	if e.GuildID != c.guildID {
 		return
 	}
@@ -243,18 +261,34 @@ func (c *Checker) HandleMessageUpdate(e *events.GuildMessageUpdate) {
 	}
 
 	newRaw := formatEntry(e.ChannelID.String(), msg.ID.String(), content)
-	replaced, err := c.replaceEntry(ctx, msgKey, oldRaw, newRaw)
+	similar, ok, err := c.applyEdit(ctx, msgKey, oldRaw, newRaw, msg.ID.String(), content, cfg.SimilarityMin)
 	if err != nil {
 		fmt.Println("valkey replace error:", err)
 		return
 	}
-	if !replaced {
+	if !ok {
 		return // entry was trimmed or expired between LRANGE and LINSERT
 	}
-
-	similar := findSimilar(content, prev, msg.ID.String(), cfg.SimilarityMin)
 	if len(similar) == 0 {
 		return
 	}
 	c.recordMatch(ctx, e.Client(), msg, cfg, content, similar)
+}
+
+// applyEdit swaps the edited message's entry in place, then re-reads the
+// list and compares the new text against the user's other messages. The
+// re-read (instead of reusing the list read before the swap) means two
+// edits by the same user at the same moment still see each other's new
+// text: whichever re-reads last sees both. ok is false when the old entry
+// was already gone, in which case nothing is compared.
+func (c *Checker) applyEdit(ctx context.Context, key, oldRaw, newRaw, messageID, content string, min float64) (similar []cachedMsg, ok bool, err error) {
+	replaced, err := c.replaceEntry(ctx, key, oldRaw, newRaw)
+	if err != nil || !replaced {
+		return nil, false, err
+	}
+	fresh, err := c.vk.Do(ctx, c.vk.B().Lrange().Key(key).Start(0).Stop(-1).Build()).AsStrSlice()
+	if err != nil && !valkey.IsValkeyNil(err) {
+		return nil, false, err
+	}
+	return findSimilar(content, fresh, messageID, min), true, nil
 }

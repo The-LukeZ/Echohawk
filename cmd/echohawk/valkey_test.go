@@ -104,3 +104,39 @@ func TestReplaceEntry_MissingOld(t *testing.T) {
 		t.Fatalf("list = %q; want [1|10|a]", got)
 	}
 }
+
+// applyEdit must compare against the list as it is after the swap, not the
+// snapshot read before it. Here message 20 was edited by a concurrent
+// handler after our snapshot, so only a fresh read can see its new text.
+func TestApplyEdit_SeesConcurrentEdit(t *testing.T) {
+	ctx := context.Background()
+	vk := newTestValkey(t)
+	c := &Checker{vk: vk}
+	key := "user:" + t.Name() + ":messages"
+	seedList(t, vk, key, "1|20|buy cheap nitro", "1|10|hello there")
+
+	similar, ok, err := c.applyEdit(ctx, key, "1|10|hello there", "1|10|buy cheap nitro", "10", "buy cheap nitro", 0.8)
+	if err != nil || !ok {
+		t.Fatalf("applyEdit = %v, %v; want ok, nil", ok, err)
+	}
+	if len(similar) != 1 || similar[0].messageID != "20" {
+		t.Fatalf("similar = %+v; want only message 20", similar)
+	}
+	if got := readList(t, vk, key); len(got) != 2 || got[1] != "1|10|buy cheap nitro" {
+		t.Fatalf("list = %q; want entry 10 replaced in place", got)
+	}
+}
+
+// When the old entry is gone, applyEdit reports not-ok and compares nothing.
+func TestApplyEdit_MissingOld(t *testing.T) {
+	ctx := context.Background()
+	vk := newTestValkey(t)
+	c := &Checker{vk: vk}
+	key := "user:" + t.Name() + ":messages"
+	seedList(t, vk, key, "1|20|buy cheap nitro")
+
+	similar, ok, err := c.applyEdit(ctx, key, "1|10|hello", "1|10|buy cheap nitro", "10", "buy cheap nitro", 0.8)
+	if err != nil || ok || similar != nil {
+		t.Fatalf("applyEdit = %v, %v, %v; want nil, false, nil", similar, ok, err)
+	}
+}
