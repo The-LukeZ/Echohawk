@@ -106,13 +106,7 @@ func (c *Checker) HandleMessage(e *events.MessageCreate) {
 	}
 
 	// --- Step 2: Find similar previous messages and collect their IDs for potential deletion ---
-	var similarMsgs []cachedMsg
-	for _, raw := range prev {
-		cached := parseEntry(raw)
-		if similarity(content, cached.content) >= cfg.SimilarityMin {
-			similarMsgs = append(similarMsgs, cached)
-		}
-	}
+	similarMsgs := findSimilar(content, prev, "", cfg.SimilarityMin)
 
 	// --- Step 3: Store the new message with its channel/message IDs ---
 	// Format: channelID|messageID|content - lets delete_all recover the IDs later.
