@@ -179,3 +179,82 @@ func (c *Checker) recordMatch(ctx context.Context, client *bot.Client, msg disco
 		c.executeActions(client, msg, cfg, count, content, similarMsgs)
 	}
 }
+
+// replaceEntry swaps oldRaw for newRaw in the list at key, keeping its
+// position. LINSERT and LREM both find the entry by its exact text rather
+// than by index, so a message pushed onto the list in between can't make
+// them hit the wrong entry. Returns false when oldRaw is no longer in the
+// list (e.g. it was trimmed away), in which case nothing changes.
+func (c *Checker) replaceEntry(ctx context.Context, key, oldRaw, newRaw string) (bool, error) {
+	pos, err := c.vk.Do(ctx,
+		c.vk.B().Linsert().Key(key).Before().Pivot(oldRaw).Element(newRaw).Build(),
+	).AsInt64()
+	if err != nil {
+		return false, err
+	}
+	if pos == -1 {
+		return false, nil // pivot not found
+	}
+	if err := c.vk.Do(ctx, c.vk.B().Lrem().Key(key).Count(1).Element(oldRaw).Build()).Error(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// HandleMessageUpdate runs when a guild message is edited. It refreshes the
+// cached copy of the message (if we have one) and runs the edited text
+// through the same similarity check as a new message, so a user can't send
+// unique messages and then edit them into duplicates to avoid detection.
+func (c *Checker) HandleMessageUpdate(e *events.GuildMessageUpdate) {
+	ctx := context.Background()
+	msg := e.Message
+	cfg := c.Cfg()
+
+	if msg.Author.Bot {
+		return
+	}
+	if e.GuildID != c.guildID {
+		return
+	}
+	if c.isChannelExcluded(e.Client().Caches, e.ChannelID, cfg.ExcludedChannels) {
+		return
+	}
+
+	content := normalize(msg.Content, cfg.UnifyAttachments)
+	msgKey := fmt.Sprintf("user:%s:messages", msg.Author.ID.String())
+
+	prev, err := c.vk.Do(ctx,
+		c.vk.B().Lrange().Key(msgKey).Start(0).Stop(-1).Build(),
+	).AsStrSlice()
+	if err != nil && !valkey.IsValkeyNil(err) {
+		fmt.Println("valkey fetch error:", err)
+		return
+	}
+
+	// e.OldMessage is not used: disgo only fills it from its message cache,
+	// which this bot doesn't enable, so our own Valkey entry is the old copy.
+	oldRaw, action := planUpdate(prev, msg.ID.String(), content)
+	switch action {
+	case updateSkip:
+		return // not cached, or the text didn't change (e.g. a link preview loaded)
+	case updateRemove:
+		c.vk.Do(ctx, c.vk.B().Lrem().Key(msgKey).Count(1).Element(oldRaw).Build())
+		return
+	}
+
+	newRaw := formatEntry(e.ChannelID.String(), msg.ID.String(), content)
+	replaced, err := c.replaceEntry(ctx, msgKey, oldRaw, newRaw)
+	if err != nil {
+		fmt.Println("valkey replace error:", err)
+		return
+	}
+	if !replaced {
+		return // entry was trimmed or expired between LRANGE and LINSERT
+	}
+
+	similar := findSimilar(content, prev, msg.ID.String(), cfg.SimilarityMin)
+	if len(similar) == 0 {
+		return
+	}
+	c.recordMatch(ctx, e.Client(), msg, cfg, content, similar)
+}

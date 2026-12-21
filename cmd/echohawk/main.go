@@ -79,6 +79,7 @@ func main() {
 		}),
 		// Pass the method as a function value with checker.HandleMessage
 		bot.WithEventListenerFunc(checker.HandleMessage),
+		bot.WithEventListenerFunc(checker.HandleMessageUpdate),
 		bot.WithEventListenerFunc(checker.HandleConfigCommand),
 		bot.WithEventListenerFunc(checker.HandleConfigMessageModalSubmit),
 	)
